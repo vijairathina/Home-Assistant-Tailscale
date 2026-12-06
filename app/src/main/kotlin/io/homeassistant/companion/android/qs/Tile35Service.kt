@@ -1,0 +1,21 @@
+package io.homeassistant.companion.android.qs
+
+import android.service.quicksettings.Tile
+import io.homeassistant.companion.android.settings.qs.TileId
+
+internal class Tile35Service : TileExtensions() {
+
+    override val tileId: TileId = TILE_ID
+
+    override fun getTile(): Tile? {
+        return if (qsTile != null) {
+            qsTile
+        } else {
+            null
+        }
+    }
+
+    companion object {
+        val TILE_ID = TileId("tile_35")
+    }
+}

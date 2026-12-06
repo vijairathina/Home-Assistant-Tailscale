@@ -1,0 +1,497 @@
+name: Pull Request
+
+on: # yamllint disable-line rule:truthy
+  workflow_dispatch:
+  pull_request:
+
+# This workflow should cancel previous builds since it means that a new commit has been made to the PR
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate_localize_setup:
+    name: "Validate Localize Setup"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check for Lokalise setup changes
+        id: changes
+        shell: bash
+        run: |
+          if git diff --name-only "origin/main...HEAD" -- '.github/actions/download-translations/' | grep -q .; then
+            echo "Lokalise setup changes detected"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Lokalise setup changes detected, skipping validation"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: $/.github/actions/download-translations
+        if: steps.changes.outputs.skip != 'true'
+        name: Download Translations
+        with:
+          lokalise-project: ${{ secrets.LOKALISE_PROJECT }}
+          lokalise-token: ${{ secrets.LOKALISE_TOKEN }}
+
+      - name: Validate French translation is not empty
+        if: steps.changes.outputs.skip != 'true'
+        shell: bash
+        run: |
+          FR_FILE="common/src/main/res/values-fr/strings.xml"
+          if [ ! -f "$FR_FILE" ]; then
+            echo "::error::French translation file not found at $FR_FILE"
+            exit 1
+          fi
+          if ! grep -q '<string ' "$FR_FILE"; then
+            echo "::error::French translation file exists but contains no string entries"
+            exit 1
+          fi
+
+      - name: Archive Translations
+        if: steps.changes.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: strings
+          path: strings.zip
+
+  yamllint:
+    name: yamllint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Register yamllint problem matcher
+        run: |
+          echo "::add-matcher::.github/workflows/matchers/yamllint.json"
+
+      - name: Validate YAML
+        run: yamllint --strict --format github .
+
+  lockfiles:
+    name: "Check Lockfiles"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      - name: Update lockfiles
+        run: ./gradlew alldependencies --write-locks
+
+      - name: Check for missing lockfiles update
+        run: |
+          if [[ $(git status --porcelain) ]]; then
+            echo $(git status --porcelain)
+            echo -e "\n❌ Uncommitted changes detected in the repository."
+            echo -e "🔍 It seems that the dependency lockfiles are outdated. Please update them by running:"
+            echo -e "   ./gradlew alldependencies --write-locks"
+            echo -e "   Then commit the updated lockfiles to your branch."
+            error_message="Dependency changes detected, but lockfiles are not updated. Run \`./gradlew alldependencies --write-locks\` and commit the changes."
+            echo "::error file=gradle/libs.versions.toml,line=1,title=⛔ Lockfile Update Required::${error_message}"
+            exit 1;
+          else
+            echo -e "\n✔️ All dependency lockfiles are up to date. No uncommitted changes detected."
+          fi
+
+  license_check:
+    name: license_check
+    needs: [lockfiles]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      - name: Generate aboutlibraries JSON
+        run: |
+          ./gradlew :app:prepareLibraryDefinitionsFullDebug \
+            :app:prepareLibraryDefinitionsMinimalDebug \
+            :automotive:prepareLibraryDefinitionsFullDebug \
+            :automotive:prepareLibraryDefinitionsMinimalDebug \
+            :wear:prepareLibraryDefinitionsDebug
+
+      - name: Check licenses
+        run: |
+          python3 .github/scripts/check_licenses.py \
+            app/build/generated/aboutLibraries/fullDebug/res/raw/aboutlibraries.json appFullDebug \
+            app/build/generated/aboutLibraries/minimalDebug/res/raw/aboutlibraries.json appMinimalDebug \
+            automotive/build/generated/aboutLibraries/fullDebug/res/raw/aboutlibraries.json automotiveFullDebug \
+            automotive/build/generated/aboutLibraries/minimalDebug/res/raw/aboutlibraries.json automotiveMinimalDebug \
+            wear/build/generated/aboutLibraries/debug/res/raw/aboutlibraries.json wearDebug
+
+  ktlint:
+    name: ktlint
+    needs: [license_check, yamllint, validate_localize_setup]
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write # To upload the SARIF report to GitHub code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      # Since `build-logic` is added with `includeBuild` we have to call ktlint explicitly on `:convention`.
+      - name: Validate ktlint
+        run: ./gradlew ktlintCheck :build-logic:convention:ktlintCheck --continue
+
+      - uses: $/.github/actions/upload-sarif-results
+        if: always()
+        with:
+          category: "KTlint"
+
+  detekt:
+    name: "Detekt"
+    needs: [lockfiles, yamllint]
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write # To upload the SARIF report to GitHub code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      # We use detektMain instead of the plain detekt task because it runs with type resolution:
+      # rules that need actual types (UnsafeCallOnNullableType, ImplicitDefaultLocale, ...) are
+      # silently skipped without it. This is also why the build compiles the analyzed variants.
+      # Since `build-logic` is added with `includeBuild` we have to call detektMain explicitly on `:convention`.
+      - name: Validate Detekt
+        run: ./gradlew detektMain :build-logic:convention:detektMain --continue
+
+      - uses: $/.github/actions/upload-sarif-results
+        if: always()
+        with:
+          category: "Detekt"
+
+  lint:
+    name: lint
+    needs: [lockfiles, ktlint]
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write # To upload the SARIF report to GitHub code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      - name: Validate Lint
+        run: ./gradlew lint --continue
+
+      - name: Upload lint reports (HTML)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lint-reports
+          path: "**/build/reports/lint-results-*.html"
+
+      - uses: $/.github/actions/upload-sarif-results
+        if: always()
+        with:
+          category: "Android Lint"
+
+  screenshot_test:
+    name: "Screenshot Tests"
+    needs: [detekt, lint, lockfiles, ktlint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      - name: Validate Screenshot Previews - app
+        uses: $/.github/actions/monitor-resources
+        with:
+          run: ./gradlew :app:testFullDebugScreenshotTestDefaultTestSuite
+
+      - name: Validate Screenshot Previews - wear
+        uses: $/.github/actions/monitor-resources
+        with:
+          run: ./gradlew :wear:testDebugScreenshotTestDefaultTestSuite
+
+      - name: Validate Screenshot Previews - common
+        uses: $/.github/actions/monitor-resources
+        with:
+          run: ./gradlew :common:testDebugScreenshotTestDefaultTestSuite
+
+      - name: Validate Screenshot Previews - webrtc
+        uses: $/.github/actions/monitor-resources
+        with:
+          run: ./gradlew :webrtc:testDebugScreenshotTestDefaultTestSuite
+
+      - uses: $/.github/actions/upload-test-results
+        if: always()
+        with:
+          test-name: Screenshot test
+          job-status: ${{ job.status }}
+
+  pr_build:
+    name: pr_build
+    needs: [lockfiles, ktlint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check for modified DB schemas on branch
+        run: |
+          if git diff --name-only --diff-filter=DMR origin/main... | grep "^common/schemas"; then
+            echo -e "\n❌ Existing database schema modified, please increase the database version instead"
+            exit 1
+          else
+            echo -e "\n✔️ No changed database schemas on branch"
+          fi
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      - name: Check version file creation
+        run: ./gradlew versionFile
+
+      - name: Build Debug APK
+        run: |
+          ./gradlew :common:assemble :app:assembleDebug :wear:assembleDebug :automotive:assembleDebug -PnoStrictMode
+
+      - name: Check for missing/modified DB schemas after build
+        run: |
+          if [[ $(git status common/schemas --porcelain) ]]; then
+            echo $(git status common/schemas --porcelain)
+            echo -e "\n❌ Found uncommitted changes in database schema directory, please make sure to include all changes in your commit(s)"
+            exit 1;
+          else
+            echo -e "\n✔️ No changes in database schema directory after build"
+          fi
+
+      - name: Archive Debug Build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: APKs
+          path: ./**/*.apk
+
+  pr_build_release:
+    name: pr_build_release
+    needs: [lockfiles, ktlint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+      - name: Generate dummy keystore
+        run: |
+          keytool -genkeypair -v \
+          -alias androiddebugkey \
+          -keyalg RSA \
+          -keysize 2048 \
+          -validity 10000 \
+          -keystore /home/runner/work/android/android/ci_dummy_keystore.keystore \
+          -dname "CN=Android CI dummy, O=Android, C=FR" \
+          -storepass android \
+          -keypass android
+      - name: Build Release
+        uses: $/.github/actions/monitor-resources
+        env:
+          KEYSTORE_PATH: /home/runner/work/android/android/ci_dummy_keystore.keystore
+          KEYSTORE_ALIAS: androiddebugkey
+          KEYSTORE_ALIAS_PASSWORD: android
+          KEYSTORE_PASSWORD: android
+        with:
+          run: ./gradlew :common:assemble :app:assembleRelease :wear:assembleRelease :automotive:assembleRelease
+
+  unit_tests:
+    name: "Unit Tests"
+    needs: [detekt, lint, lockfiles, ktlint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      - name: Run test
+        # Only run expected tests to minimize CI usage. `automotive` shares the same sourceSet as `app`.
+        # No minimal flavor specific tests currently exist, but minimal is compiled to avoid breaking
+        # it silently.
+        run: |
+          ./gradlew test \
+            -x :automotive:test \
+            -x :app:testMinimalDebugUnitTest \
+            :app:compileMinimalDebugUnitTestKotlin
+
+      - uses: $/.github/actions/upload-test-results
+        if: always()
+        with:
+          test-name: Unit test
+          job-status: ${{ job.status }}
+
+  build_emulator_wtf_apks:
+    name: "Build Emulator.wtf APKs"
+    needs: [detekt, lint, lockfiles, ktlint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      - name: Build x86 and x86_64 APKs
+        run: ./gradlew :app:assembleDebug :app:assembleAndroidTest -Pabis=x86,x86_64
+
+      - name: Build device list
+        run: |
+          MIN=$(grep '^androidSdk-min' gradle/libs.versions.toml | cut -d'"' -f2)
+          MAX=$(grep '^androidSdk-target' gradle/libs.versions.toml | cut -d'"' -f2)
+          {
+            for v in $(seq "$MIN" "$MAX"); do
+              echo "model=Pixel7,version=$v"
+            done
+          } > devices.txt
+
+      - name: Upload emulator.wtf inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulator-wtf-inputs
+          # A partial re-run re-triggers "PR Emulator.wtf" without rebuilding these
+          # APKs, so they must outlive the original run. Past that it skips itself.
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            app/build/outputs/apk/full/debug/app-full-debug.apk
+            app/build/outputs/apk/minimal/debug/app-minimal-debug.apk
+            app/build/outputs/apk/androidTest/full/debug/app-full-debug-androidTest.apk
+            app/build/outputs/apk/androidTest/minimal/debug/app-minimal-debug-androidTest.apk
+            devices.txt
+
+  instrumentation_test:
+    name: "Instrumentation Tests"
+    needs: [detekt, lint, lockfiles, ktlint]
+    runs-on: ubuntu-latest
+    strategy:
+      # We want the result of each device to be reported, so we can't fail-fast
+      fail-fast: false
+      matrix:
+        configuration:
+          - api-level: 33
+            arch: x86_64
+            profile: "automotive_1024p_landscape"
+            target: "android-automotive"
+            gradle_target: ":automotive:connectedFullDebugAndroidTest :automotive:connectedMinimalDebugAndroidTest :common:connectedDebugAndroidTest :microwakeword:connectedDebugAndroidTest"
+          - api-level: "34"
+            system-image-api-level: "34-ext9"
+            arch: x86_64
+            profile: "automotive_1024p_landscape"
+            target: "android-automotive"
+            gradle_target: ":automotive:connectedFullDebugAndroidTest :automotive:connectedMinimalDebugAndroidTest :common:connectedDebugAndroidTest :microwakeword:connectedDebugAndroidTest"
+          - api-level: 26
+            arch: x86
+            profile: "wearos_square"
+            target: "android-wear"
+            gradle_target: ":wear:connectedDebugAndroidTest :common:connectedDebugAndroidTest"
+          - api-level: 34
+            arch: x86_64
+            profile: "wearos_small_round"
+            target: "android-wear"
+            gradle_target: ":wear:connectedDebugAndroidTest :common:connectedDebugAndroidTest"
+    steps:
+      - name: Delete unnecessary tools 🔧
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          android: false # Don't remove Android tools
+          preinstalled-runtimes: true # Remove image tool cache - rm -rf "$AGENT_TOOLSDIRECTORY"
+          docker-images: false # Takes 16s, enable if needed in the future
+          large-packages: false # includes google-cloud-sdk and it's slow
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-build-env
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          mock-google-services: "true"
+
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls /dev/kvm
+
+      - name: Build projects and run instrumentation tests
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          MONITOR_LABEL: instrumentation-${{ matrix.configuration.api-level }}-${{ matrix.configuration.profile }}
+        with:
+          api-level: ${{ matrix.configuration.api-level }}
+          arch: ${{ matrix.configuration.arch }}
+          force-avd-creation: false
+          disable-animations: true
+          disk-size: 2G # We need to ensure that there is enough space for the emulator to run. If not we get 'Failed to commit install' errors.
+          heap-size: 1G
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          profile: ${{ matrix.configuration.profile }}
+          target: ${{ matrix.configuration.target }}
+          system-image-api-level: ${{ matrix.configuration.system-image-api-level }}
+          # emulator-runner executes every script line in a separate shell, so the monitor
+          # must be started and killed within a single command.
+          script: .github/actions/monitor-resources/monitor.sh ./gradlew ${{ matrix.configuration.gradle_target }}
+
+      - uses: $/.github/actions/upload-test-results
+        if: always()
+        with:
+          test-name: Instrumentation test (API${{ matrix.configuration.api-level }}) ${{ matrix.configuration.target }}
+          job-status: ${{ job.status }}

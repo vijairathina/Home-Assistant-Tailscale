@@ -1,0 +1,166 @@
+{
+    $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+    configMigration: true,
+    extends: [
+        'config:best-practices',
+        'group:linters',
+        'group:monorepos',
+        'group:recommended',
+    ],
+    skipArtifactsUpdate: true,
+    gitIgnoredAuthors: [
+        'github-actions[bot]@users.noreply.github.com',
+    ],
+    minimumReleaseAge: '3 days',
+    hostRules: [
+        {
+            matchHost: 'repo.maven.apache.org',
+            concurrentRequestLimit: 1,
+            maxRequestsPerSecond: 8,
+        },
+        {
+            matchHost: 'plugins.gradle.org',
+            concurrentRequestLimit: 1,
+            maxRequestsPerSecond: 8,
+        },
+        {
+            matchHost: 'dl.google.com',
+            concurrentRequestLimit: 1,
+            maxRequestsPerSecond: 8,
+        },
+        {
+            matchHost: 'jitpack.io',
+            concurrentRequestLimit: 1,
+            maxRequestsPerSecond: 8,
+        },
+    ],
+    customManagers: [
+        {
+            customType: 'regex',
+            description: 'Maestro CLI used by the e2e workflow, released on GitHub with a cli- tag prefix',
+            managerFilePatterns: ['/^\\.github/workflows/e2e\\.yml$/'],
+            matchStrings: ['MAESTRO_VERSION: (?<currentValue>\\S+)'],
+            depNameTemplate: 'mobile-dev-inc/Maestro',
+            datasourceTemplate: 'github-releases',
+            extractVersionTemplate: '^cli-(?<version>.+)$',
+        },
+        {
+            customType: 'regex',
+            description: 'Tool versions pinned in workflow env blocks and annotated with a `# renovate:` comment, such as uv and zizmor',
+            managerFilePatterns: ['/^\\.github/workflows/.+\\.ya?ml$/'],
+            matchStrings: [
+                '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s*[A-Z_]+_VERSION: "(?<currentValue>[^"]+)"',
+            ],
+        },
+    ],
+    packageRules: [
+        {
+            matchManagers: ['bundler'],
+            skipArtifactsUpdate: false,
+        },
+        {
+            matchDatasources: [
+                'maven',
+            ],
+            registryUrls: [
+                'https://repo1.maven.org/maven2/',
+                'https://plugins.gradle.org/m2/',
+                'https://dl.google.com/android/maven2/',
+                'https://jitpack.io',
+            ],
+        },
+        {
+            description: 'Guava publishes -android and -jre variants of each release, only follow the -android one. Maven versioning keeps 33.x.y-android at least as new as the suffix-less 33.x.y that security advisories name as the fix.',
+            matchPackageNames: [
+                '/^com.google.guava:/',
+            ],
+            versioning: 'maven',
+            allowedVersions: '/-android$/',
+        },
+        {
+            description: 'BlurView tags are prefixed with version-, which hides the major from the default gradle versioning',
+            matchPackageNames: [
+                'com.github.Dimezis:BlurView',
+            ],
+            versioning: 'regex:^version-(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$',
+        },
+        {
+            groupName: 'org.jetbrains.kotlin:*',
+            matchPackageNames: [
+                'org.jetbrains.kotlin:{/,}**',
+                'org.jetbrains.kotlin.{/,}**',
+                'com.google.devtools.ksp{/,}**'
+            ],
+        },
+        {
+            groupName: 'org.jetbrains.kotlin-wrappers:*',
+            matchPackageNames: [
+                'org.jetbrains.kotlin-wrappers:{/,}**',
+            ],
+        },
+        {
+            groupName: 'org.jetbrains.kotlinx.*',
+            matchPackageNames: [
+                'org.jetbrains.kotlinx:{/,}**',
+                'org.jetbrains.kotlinx.{/,}**',
+            ],
+        },
+        {
+            groupName: 'androidx.compose.*',
+            matchPackageNames: [
+                '!androidx.compose.compiler{/,}**',
+                '!androidx.wear.compose{/,}**',
+                'androidx.compose{/,}**',
+                'org.jetbrains.compose{/,}**',
+            ],
+        },
+        {
+            groupName: 'androidx.*',
+            matchPackageNames: [
+                '!androidx.compose{/,}**',
+                '!androidx.wear.compose{/,}**',
+                '!androidx.webkit{/,}**',
+                'androidx.{/,}**',
+            ],
+        },
+        {
+            groupName: 'androidx.webkit:*',
+            matchPackageNames: [
+                'androidx.webkit:{/,}**',
+            ],
+        },
+        {
+            groupName: 'com.android.*',
+            matchPackageNames: [
+                '!com.android.tools.screenshot{/,}**',
+                'com.android:{/,}**',
+                'com.android.{/,}**',
+            ],
+        },
+        {
+            groupName: 'com.android.*.screenshot',
+            matchPackageNames: [
+                'com.android.tools.screenshot{/,}**',
+            ],
+        },
+        {
+            groupName: 'com.google.firebase.*',
+            matchPackageNames: [
+                'com.google.firebase.{/,}**',
+            ],
+        },
+        {
+            groupName: 'com.google.android.*',
+            matchPackageNames: [
+                'com.google.android:{/,}**',
+                'com.google.android.{/,}**',
+            ],
+        },
+        {
+            groupName: 'com.fasterxml.jackson.*',
+            matchPackageNames: [
+                'com.fasterxml.jackson.{/,}**',
+            ],
+        },
+    ],
+}
